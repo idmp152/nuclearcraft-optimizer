@@ -225,8 +225,8 @@ static inline double score_fun(int64_t total_rf, int64_t total_heat, const React
     double rf_per_heat = (double)state->fuel_rf / (double)state->fuel_heat;
     double eps = 0.1 * rf_per_heat;
 
-    // subtracting eps*total_heat gives a slight slope to the plateau of rf/t
-    // to guide the optimizer towards adding more cooling, but less than how much points a cell gives you
+    // subtracting eps*total_heat gives a slight slope to the plateau of rf/t to guide the optimizer towards adding more cooling,
+    // but this bonus should be less than the score given by placing a fuel cell 
     // then we connect both of the tilted plateaus with a slope (can be calculated as an equation of a line passing through two points):
     // P_0 = rf_low - eps*total_heat
     // P_1 = rf_low + fuel_rf
