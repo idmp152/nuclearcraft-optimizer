@@ -31,9 +31,9 @@ typedef struct {
     int depth;
     int strides[6];
     int cooler_heat;
-    int cell_rf;
-    int cell_heat;
-    int cell_total;
+    int64_t cell_rf;
+    int64_t cell_heat;
+    int64_t cell_total;
     int fuel_heat;
     int fuel_rf;
     int graphite_total;
@@ -141,12 +141,12 @@ void reset_accumulators(ReactorState* state) {
     state->speed_block_total = 0;
 }
 
-static inline void calc_totals(const ReactorState* state, int* total_rf, int* total_heat) {
-    *total_rf = state->cell_rf + state->active_graphite_total * state->cell_total * state->fuel_rf / 10;
-    *total_heat = state->cell_heat + state->cooler_heat + state->graphite_total * state->cell_total * state->fuel_rf / 5;
+static inline void calc_totals(const ReactorState* state, int64_t* total_rf, int64_t* total_heat) {
+    *total_rf = (int64_t)state->cell_rf + (int64_t)state->active_graphite_total * state->cell_total * state->fuel_rf / 10;
+    *total_heat = (int64_t)state->cell_heat + state->cooler_heat + (int64_t)state->graphite_total * state->cell_total * state->fuel_rf / 5;
 }
 
-void eval_full(const uint8_t* grid, ReactorState* state, int* total_rf, int* total_heat) {
+void eval_full(const uint8_t* grid, ReactorState* state, int64_t* total_rf, int64_t* total_heat) {
     reset_accumulators(state);
     for (int i = 1; i < state->width - 1; ++i) {
         for (int j = 1; j < state->height - 1; ++j) {
@@ -221,34 +221,35 @@ enum ScoreMode {
     MODE_BREEDING
 };
 
-static inline double score_fun(int total_rf, int total_heat, const ReactorState* state, int mode) {
-    if (total_heat > 0) return -10 * (double)total_heat;
+static inline double score_fun(int64_t total_rf, int64_t total_heat, const ReactorState* state, int mode) {
+    double rf_per_heat = (double)state->fuel_rf / (double)state->fuel_heat;
+    double eps = 0.1 * rf_per_heat;
 
-    //TODO(idmp152): think how to adapt for high-heat fuels (800 by 640 HEU)
-    // we calculate how much cooling is utilized to cool the cells
-    // then multiply the current cooling budget (total heat is negative)
-    // by the utilization (lots of cooling with no cells gives a small bonus, as well as having
-    // many cells without a cooling budget for placing more); parabola forms a peak
-    int heat_gen = total_heat - state->cooler_heat;
-    double cool_util = (state->cooler_heat < 0)
-        ? ((double)heat_gen / -(double)state->cooler_heat)
-        : 0.0;
-
-    double cool_bonus = -(double)total_heat * cool_util;
-
+    // subtracting eps*total_heat gives a slight slope to the plateau of rf/t
+    // to guide the optimizer towards adding more cooling, but less than how much points a cell gives you
+    // then we connect both of the tilted plateaus with a slope (can be calculated as an equation of a line passing through two points):
+    // P_0 = rf_low - eps*total_heat
+    // P_1 = rf_low + fuel_rf
+    // kx1 + b = P_0
+    // kx2 + b = P_1
     switch (mode) {
-        case MODE_POWER:
-            return (double)total_rf + cool_bonus - 30*(double)state->cell_total;
-        case MODE_BREEDING:
-            return (double)state->cell_total * (1.0 + (double)state->speed_block_total);
-        case MODE_EFFICIENCY:
+        case MODE_POWER: {
+            double b = (double)total_rf;
+            if (total_heat > 0) {
+                double k = -rf_per_heat;
+                return b + k * (double)total_heat;
+            }
+            return b - eps * (double)total_heat;
+        }
+        case MODE_BREEDING: //TODO(idmp152): needs optimization!
+            return ((double)state->cell_total - fmax(0.0, (double)total_heat) / (double)state->fuel_heat) * (1.0 + (double)state->speed_block_total);
+        case MODE_EFFICIENCY: //TODO(idmp152): needs optimization!
         default:
             if (state->cell_total == 0) return 0.0;
-            return 100.0 * ((double)total_rf / (double)state->cell_total)
-                 + 0.05 * (double)total_rf
-                 + 0.1 * cool_bonus;
+            return (double)total_rf / (double)state->cell_total - fmax(0.0, (double)total_heat) * rf_per_heat;
     }
 }
+
 
 static uint32_t rng_state = 123456789u;
 static inline uint32_t xorshift_rand() {
@@ -266,7 +267,6 @@ static inline double rand_double() {
 static const uint8_t ALLOWED_BLOCKS[] = {
     BLK_AIR,
     BLK_CELL,
-    BLK_GRAPHITE,
     BLK_COOLER_STD,
     BLK_COOLER_WATER,
     BLK_COOLER_CRYOTHEUM,
@@ -275,6 +275,7 @@ static const uint8_t ALLOWED_BLOCKS[] = {
     BLK_COOLER_GLOWSTONE,
     BLK_COOLER_COOLANT,
     BLK_COOLER_HELIUM,
+    BLK_GRAPHITE,
     BLK_SPEED
 }; // TODO(idmp152): Can possibly be changed by user
 #define ALLOWED_COUNT (sizeof(ALLOWED_BLOCKS) / sizeof(ALLOWED_BLOCKS[0]))
@@ -288,7 +289,13 @@ void optimize(uint8_t* grid, ReactorState* state, double T_start, double T_end, 
     uint8_t best_grid[MAX_GRID_SIZE];
     memcpy(best_grid, grid, total_cells);
 
-    double best_score = -99999999999999;
+    double best_score = 0.;
+    int active_block_count = ALLOWED_COUNT;
+    if (mode == MODE_POWER) {
+        active_block_count = ALLOWED_COUNT - 2;
+    } else if (mode == MODE_EFFICIENCY) {
+        active_block_count = ALLOWED_COUNT - 1;
+    }
     for(int i = 0; i < iterations; ++i) {
         int replacements  = 0;
         int replacement_idx[5];
@@ -298,7 +305,7 @@ void optimize(uint8_t* grid, ReactorState* state, double T_start, double T_end, 
             int r_idx = idx3d(1 + xorshift_rand() % (state->width - 2),
                 1 + xorshift_rand() % (state->height - 2),
                 1 + xorshift_rand() % (state->depth - 2), state->width, state->height);
-            uint8_t r_block = ALLOWED_BLOCKS[xorshift_rand() % (ALLOWED_COUNT - (mode != MODE_BREEDING))];
+            uint8_t r_block = ALLOWED_BLOCKS[xorshift_rand() % active_block_count];
 
             if (r_block == grid[r_idx]) continue;
             replacement_idx[replacements] = r_idx;
@@ -307,7 +314,7 @@ void optimize(uint8_t* grid, ReactorState* state, double T_start, double T_end, 
             ++replacements;
         } while (rand_double() < 0.5 * (T / T_start) && replacements < 5); // TODO(idmp152): magic, 0.5 coeff can be varied for efficiency, as well as max replacements
 
-        int rf = 0, heat = 0;
+        int64_t rf = 0, heat = 0;
         calc_totals(state, &rf, &heat);
         double new_score = score_fun(rf, heat, state, mode);
         if (new_score > score || rand_double() < exp((new_score - score)/T)) {
@@ -416,26 +423,26 @@ static inline int calc_default_iterations(int w, int h, int d) {
     return iters;
 }
 
-static inline double calc_start_temp(int w, int h, int d, int fuel_rf, int fuel_heat, int mode) {
+static inline double calc_start_temp(int w, int h, int d, int fuel_rf, int mode) {
     // TODO(idmp152): make universal!! block type count, probability and number of trials are hardcoded
     // Estimates come from e^(-|delta|/T) = 80% = 0.8; T = |delta|/(-ln(0.8))
     // where |delta| ~ P_cell * E[replacements] * A
     // where A is an estimate of the average jump after 1 replacement in the score from the current condition at high temperatures
     // E[replacements] (Bernoulli trials up to 5, see optimize()) = 1 + 0.5 + 0.5^2 + 0.5^3 + 0.5^4 = 1.9375
     // breeding: P_cell = 2/12 (speed block and fuel cell); A = 0.5 + (V/12), see score_fun
-    // power: P_cell = 1/11; A = 1.5*fuel_rf (one cell has ~0.5 neighbours at the start) + 0.5*fuel_heat (some cool_bonus prediction) - 30
-    // efficiency: main term is 100*fuel_rf/(N_cells), others are negligible
+    // power: P_cell = 1/10; A = 1.5*fuel_rf (one cell has ~0.5 neighbours at the start)
+    // efficiency: A ~ total_rf/cell_total
     double T_start;
     switch (mode) {
         case MODE_BREEDING:
             T_start = 1.447 * (0.5 + w*h*d/12.);
             break;
         case MODE_POWER:
-            T_start = 0.79 * (1.5*(double)fuel_rf + 0.5*fuel_heat - 30);
+            T_start = 0.87 * (1.5*(double)fuel_rf);
             break;
         case MODE_EFFICIENCY:
         default:
-            T_start = 0.79 * (100*(double)fuel_rf/(w*h*d/11.));
+            T_start = 0.79 * ((double)fuel_rf/(w*h*d/11.));
             break;
     }
 
@@ -461,14 +468,14 @@ int main() {
 
     init_grid(grid, w, h, d, &state);
 
-    double T_start = calc_start_temp(w,h,d,fuel_rf, fuel_heat, mode);
-    double T_end = (mode == MODE_BREEDING) ? 0.1 : 0.01;
+    double T_start = calc_start_temp(w, h, d, fuel_rf, mode);
+    double T_end = 0.1;
     optimize(grid, &state, T_start, T_end, iterations, mode);
 
-    int rf = 0, heat = 0;
+    int64_t rf = 0, heat = 0;
     eval_full(grid, &state, &rf, &heat);
     print_grid(grid, &state);
-    printf("rf/t: %d, heat: %d H/t, cells: %d, efficiency: %d%%", rf, heat, state.cell_total, rf / state.cell_total);
+    printf("rf/t: %lld, heat: %lld H/t, cells: %d, efficiency: %d%%, cells*(1+speed blocks): %d\n", rf, heat, state.cell_total, rf / state.cell_total, state.cell_total*(1+state.speed_block_total));
     return 0;
 }
 //TODO(idmp152): get rid of magic numbers hopefully
