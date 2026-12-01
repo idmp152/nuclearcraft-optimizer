@@ -412,7 +412,7 @@ int prompt_mode(void) {
 }
 
 #define ITERATIONS_PER_BLOCK 2000
-#define ITERATIONS_LOWER_BOUND 100000
+#define ITERATIONS_LOWER_BOUND 1000000
 
 static inline int calc_default_iterations(int w, int h, int d) {
     int volume = w * h * d;
