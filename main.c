@@ -243,10 +243,15 @@ static inline double score_fun(int64_t total_rf, int64_t total_heat, const React
         }
         case MODE_BREEDING: //TODO(idmp152): needs optimization!
             return ((double)state->cell_total - fmax(0.0, (double)total_heat) / (double)state->fuel_heat) * (1.0 + (double)state->speed_block_total);
-        case MODE_EFFICIENCY: //TODO(idmp152): needs optimization!
-        default:
+        case MODE_EFFICIENCY:
+        default: {
             if (state->cell_total == 0) return 0.0;
-            return (double)total_rf / (double)state->cell_total - fmax(0.0, (double)total_heat) * rf_per_heat;
+            double eff = (double)total_rf / (double)state->cell_total;
+            if (total_heat > 0) {
+                return eff - (double)total_heat/(double)(state->cell_total*2);
+            }
+            return eff;
+        }
     }
 }
 
@@ -442,7 +447,7 @@ static inline double calc_start_temp(int w, int h, int d, int fuel_rf, int mode)
             break;
         case MODE_EFFICIENCY:
         default:
-            T_start = 0.79 * ((double)fuel_rf/(w*h*d/11.));
+            T_start = 0.79 * (double)fuel_rf;
             break;
     }
 
