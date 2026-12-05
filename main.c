@@ -301,10 +301,12 @@ void optimize(uint8_t* grid, ReactorState* state, double T_start, double T_end, 
     } else if (mode == MODE_EFFICIENCY) {
         active_block_count = ALLOWED_COUNT - 1;
     }
+    int bad_steps = 0;
+    double moving_average_prob = 0.;
     for(int i = 0; i < iterations; ++i) {
         int replacements  = 0;
-        int replacement_idx[5];
-        int replacement_old_blocks[5];
+        int replacement_idx[16];
+        int replacement_old_blocks[16];
         ReactorState old_state = *state;
         do {
             int r_idx = idx3d(1 + xorshift_rand() % (state->width - 2),
@@ -317,11 +319,20 @@ void optimize(uint8_t* grid, ReactorState* state, double T_start, double T_end, 
             replacement_old_blocks[replacements] = grid[r_idx];
             replace_block(grid, state, r_idx, r_block);
             ++replacements;
-        } while (rand_double() < 0.5 * (T / T_start) && replacements < 5); // TODO(idmp152): magic, 0.5 coeff can be varied for efficiency, as well as max replacements
+        } while (rand_double() < 0.85 * (T / T_start) && replacements < 15); // TODO(idmp152): magic, 0.5 coeff can be varied for efficiency, as well as max replacements
 
         int64_t rf = 0, heat = 0;
         calc_totals(state, &rf, &heat);
         double new_score = score_fun(rf, heat, state, mode);
+        if (new_score < score) {
+            moving_average_prob += exp((new_score - score)/T);
+            ++bad_steps;
+        }
+        if (i % 500000 == 0 && bad_steps > 0) {
+            printf("Iteration: %d; Probability: %.1f%%\n", i, (moving_average_prob/bad_steps)*100.);
+            bad_steps = 0;
+            moving_average_prob = 0.;
+        }
         if (new_score > score || rand_double() < exp((new_score - score)/T)) {
             score = new_score;
 
@@ -447,7 +458,7 @@ static inline double calc_start_temp(int w, int h, int d, int fuel_rf, int mode)
             break;
         case MODE_EFFICIENCY:
         default:
-            T_start = 0.79 * (double)fuel_rf;
+            T_start = 1000*(double)fuel_rf / (w*h*d);
             break;
     }
 
