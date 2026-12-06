@@ -285,6 +285,55 @@ static const uint8_t ALLOWED_BLOCKS[] = {
 }; // TODO(idmp152): Can possibly be changed by user
 #define ALLOWED_COUNT (sizeof(ALLOWED_BLOCKS) / sizeof(ALLOWED_BLOCKS[0]))
 
+static inline int get_active_block_count(int mode) {
+    switch (mode) {
+        case MODE_BREEDING:
+            return ALLOWED_COUNT;
+        case MODE_EFFICIENCY:
+            return ALLOWED_COUNT - 1;
+        case MODE_POWER:
+            return ALLOWED_COUNT - 2;
+    }
+}
+
+double step(uint8_t* grid, ReactorState* state, double T, double T_start, int active_block_count, int mode, double* score, double* best_score, int total_cells, uint8_t* best_grid) {
+    int replacements  = 0;
+    int replacement_idx[16];
+    int replacement_old_blocks[16];
+    ReactorState old_state = *state;
+    do {
+        int r_idx = idx3d(1 + xorshift_rand() % (state->width - 2),
+            1 + xorshift_rand() % (state->height - 2),
+            1 + xorshift_rand() % (state->depth - 2), state->width, state->height);
+        uint8_t r_block = ALLOWED_BLOCKS[xorshift_rand() % active_block_count];
+
+        if (r_block == grid[r_idx]) continue;
+        replacement_idx[replacements] = r_idx;
+        replacement_old_blocks[replacements] = grid[r_idx];
+        replace_block(grid, state, r_idx, r_block);
+        ++replacements;
+    } while (rand_double() < 0.85 * (T / T_start) && replacements < 15); // TODO(idmp152): magic, 0.5 coeff can be varied for efficiency, as well as max replacements
+
+    int64_t rf = 0, heat = 0;
+    calc_totals(state, &rf, &heat);
+    double new_score = score_fun(rf, heat, state, mode);
+    double delta = new_score - *score;
+    if (delta >= 0 || rand_double() < exp(delta/T)) {
+        *score = new_score;
+
+        if (best_score && best_grid && new_score > *best_score && heat <= 0) {
+            memcpy(best_grid, grid, total_cells);
+            *best_score = new_score;
+        }
+    } else {
+        for (int j = replacements - 1; j >= 0; --j) {
+            grid[replacement_idx[j]] = replacement_old_blocks[j];
+        }
+        *state = old_state;
+    }
+    return delta;
+}
+
 void optimize(uint8_t* grid, ReactorState* state, double T_start, double T_end, int iterations, int mode) {
     double T = T_start;
     double alpha = pow(T_end / T_start, 1./iterations);
@@ -295,56 +344,19 @@ void optimize(uint8_t* grid, ReactorState* state, double T_start, double T_end, 
     memcpy(best_grid, grid, total_cells);
 
     double best_score = 0.;
-    int active_block_count = ALLOWED_COUNT;
-    if (mode == MODE_POWER) {
-        active_block_count = ALLOWED_COUNT - 2;
-    } else if (mode == MODE_EFFICIENCY) {
-        active_block_count = ALLOWED_COUNT - 1;
-    }
+    int active_block_count = get_active_block_count(mode);
     int bad_steps = 0;
     double moving_average_prob = 0.;
     for(int i = 0; i < iterations; ++i) {
-        int replacements  = 0;
-        int replacement_idx[16];
-        int replacement_old_blocks[16];
-        ReactorState old_state = *state;
-        do {
-            int r_idx = idx3d(1 + xorshift_rand() % (state->width - 2),
-                1 + xorshift_rand() % (state->height - 2),
-                1 + xorshift_rand() % (state->depth - 2), state->width, state->height);
-            uint8_t r_block = ALLOWED_BLOCKS[xorshift_rand() % active_block_count];
-
-            if (r_block == grid[r_idx]) continue;
-            replacement_idx[replacements] = r_idx;
-            replacement_old_blocks[replacements] = grid[r_idx];
-            replace_block(grid, state, r_idx, r_block);
-            ++replacements;
-        } while (rand_double() < 0.85 * (T / T_start) && replacements < 15); // TODO(idmp152): magic, 0.5 coeff can be varied for efficiency, as well as max replacements
-
-        int64_t rf = 0, heat = 0;
-        calc_totals(state, &rf, &heat);
-        double new_score = score_fun(rf, heat, state, mode);
-        if (new_score < score) {
-            moving_average_prob += exp((new_score - score)/T);
+        double delta = step(grid, state, T, T_start, active_block_count, mode, &score, &best_score, total_cells, best_grid);
+        if (delta < 0) {
+            moving_average_prob += exp(delta/T);
             ++bad_steps;
         }
         if (i % 500000 == 0 && bad_steps > 0) {
             printf("Iteration: %d; Probability: %.1f%%\n", i, (moving_average_prob/bad_steps)*100.);
             bad_steps = 0;
             moving_average_prob = 0.;
-        }
-        if (new_score > score || rand_double() < exp((new_score - score)/T)) {
-            score = new_score;
-
-            if (new_score > best_score && heat <= 0) {
-                memcpy(best_grid, grid, total_cells);
-                best_score = new_score;
-            }
-        } else {
-            for (int j = replacements - 1; j >= 0; --j) {
-                grid[replacement_idx[j]] = replacement_old_blocks[j];
-            }
-            *state = old_state;
         }
         T = alpha*T;
     }
@@ -439,30 +451,29 @@ static inline int calc_default_iterations(int w, int h, int d) {
     return iters;
 }
 
-static inline double calc_start_temp(int w, int h, int d, int fuel_rf, int mode) {
-    // TODO(idmp152): make universal!! block type count, probability and number of trials are hardcoded
-    // Estimates come from e^(-|delta|/T) = 80% = 0.8; T = |delta|/(-ln(0.8))
-    // where |delta| ~ P_cell * E[replacements] * A
-    // where A is an estimate of the average jump after 1 replacement in the score from the current condition at high temperatures
-    // E[replacements] (Bernoulli trials up to 5, see optimize()) = 1 + 0.5 + 0.5^2 + 0.5^3 + 0.5^4 = 1.9375
-    // breeding: P_cell = 2/12 (speed block and fuel cell); A = 0.5 + (V/12), see score_fun
-    // power: P_cell = 1/10; A = 1.5*fuel_rf (one cell has ~0.5 neighbours at the start)
-    // efficiency: A ~ total_rf/cell_total
-    double T_start;
-    switch (mode) {
-        case MODE_BREEDING:
-            T_start = 1.447 * (0.5 + w*h*d/12.);
-            break;
-        case MODE_POWER:
-            T_start = 0.87 * (1.5*(double)fuel_rf);
-            break;
-        case MODE_EFFICIENCY:
-        default:
-            T_start = 1000*(double)fuel_rf / (w*h*d);
-            break;
+#define CALC_CONTROL_PARAMS_ITERATIONS 500000
+#define START_PROBABILITY 0.8
+#define END_TEMP_COEFF 1
+void calc_control_params(uint8_t* grid, ReactorState state, int mode, double* out_T_start, double* out_T_end) {
+    double T = 1e15;
+    int active_block_count = get_active_block_count(mode);
+    int total_cells = state.width * state.height * state.depth;
+    double score = 0.;
+    double delta_sum = 0.;
+    double delta_min = 1e15;
+    int delta_count = 0;
+    for (int i = 0; i < CALC_CONTROL_PARAMS_ITERATIONS; ++i) {
+        double delta = fabs(step(grid, &state, T, T, active_block_count, mode, &score, NULL, total_cells, NULL));
+        if (delta > 1e-5) {
+            delta_sum += delta;
+            ++delta_count;
+            if (delta < delta_min) {
+                delta_min = delta;
+            }
+        }
     }
-
-    return (T_start > 2.0) ? T_start : 2.0;
+    *out_T_start = (delta_sum/delta_count)/(-log(START_PROBABILITY));
+    *out_T_end = END_TEMP_COEFF*delta_min;
 }
 
 int main() {
@@ -483,15 +494,15 @@ int main() {
     state.fuel_heat = fuel_heat;
 
     init_grid(grid, w, h, d, &state);
-
-    double T_start = calc_start_temp(w, h, d, fuel_rf, mode);
-    double T_end = 0.1;
+    double T_start, T_end;
+    calc_control_params(grid, state, mode, &T_start, &T_end);
+    init_grid(grid, w, h, d, &state);
     optimize(grid, &state, T_start, T_end, iterations, mode);
 
     int64_t rf = 0, heat = 0;
     eval_full(grid, &state, &rf, &heat);
     print_grid(grid, &state);
-    printf("rf/t: %lld, heat: %lld H/t, cells: %d, efficiency: %d%%, cells*(1+speed blocks): %d\n", rf, heat, state.cell_total, rf / state.cell_total, state.cell_total*(1+state.speed_block_total));
+    printf("rf/t: %lld, heat: %lld H/t, cells: %lld, efficiency(real): %lld%%, efficiency(in-game): %lld%%, cells*(1+speed blocks): %lld\n", rf, heat, state.cell_total, rf / state.cell_total, rf * 100 / state.cell_total / fuel_rf, state.cell_total*(1+state.speed_block_total));
     return 0;
 }
 //TODO(idmp152): get rid of magic numbers hopefully
